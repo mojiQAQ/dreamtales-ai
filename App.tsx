@@ -1,0 +1,267 @@
+import React, { useState, useEffect } from 'react';
+import { STYLES, ASPECT_RATIOS } from './constants';
+import { Scene, ArtStyle, AspectRatio } from './types';
+import { generateStoryStructure, generateSceneImage, generateSceneVideo } from './services/geminiService';
+import { Button } from './components/Button';
+import { SceneCard } from './components/SceneCard';
+
+const App: React.FC = () => {
+  const [hasApiKey, setHasApiKey] = useState<boolean>(false);
+  const [topic, setTopic] = useState('');
+  const [title, setTitle] = useState('');
+  const [scenes, setScenes] = useState<Scene[]>([]);
+  const [step, setStep] = useState<0 | 1 | 2>(0); // 0: Input, 1: Edit/Review, 2: Production
+  const [selectedStyle, setSelectedStyle] = useState<ArtStyle>(ArtStyle.DISNEY);
+  const [selectedAspectRatio, setSelectedAspectRatio] = useState<AspectRatio>('16:9');
+  const [isLoading, setIsLoading] = useState(false);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+
+  // Initial API Key Check
+  useEffect(() => {
+    const apiKey = process.env.API_KEY || process.env.GEMINI_API_KEY;
+    setHasApiKey(!!apiKey);
+    if (!apiKey) {
+      console.warn("No API key found. Please set GEMINI_API_KEY in your environment variables.");
+    }
+  }, []);
+
+
+  const handleGenerateStory = async () => {
+    if (!topic.trim()) return;
+    setIsLoading(true);
+    setGlobalError(null);
+    try {
+      const storyData = await generateStoryStructure(topic);
+      setTitle(storyData.title);
+      const newScenes: Scene[] = storyData.scenes.map((s, i) => ({
+        id: `scene-${Date.now()}-${i}`,
+        storyText: s.storyText,
+        visualPrompt: s.visualPrompt,
+        status: 'pending'
+      }));
+      setScenes(newScenes);
+      setStep(1);
+    } catch (e: any) {
+      setGlobalError(e.message || "Failed to generate story. Please try again.");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleUpdateScene = (id: string, updates: Partial<Scene>) => {
+    setScenes(prev => prev.map(s => s.id === id ? { ...s, ...updates } : s));
+  };
+
+  const handleGenerateImage = async (id: string) => {
+    const scene = scenes.find(s => s.id === id);
+    if (!scene) return;
+
+    handleUpdateScene(id, { status: 'generating-image', error: undefined });
+    try {
+      const base64Image = await generateSceneImage(scene.visualPrompt, selectedStyle, selectedAspectRatio);
+      handleUpdateScene(id, { 
+        status: 'image-ready', 
+        imageUrl: base64Image,
+        aspectRatio: selectedAspectRatio // Store the ratio used
+      });
+    } catch (e: any) {
+      handleUpdateScene(id, { status: 'error', error: "Image failed: " + e.message });
+    }
+  };
+
+  const handleGenerateVideo = async (id: string) => {
+    const scene = scenes.find(s => s.id === id);
+    if (!scene || !scene.imageUrl) return;
+
+    // Check Key again before expensive/paid operation
+    if (!hasApiKey) {
+        setGlobalError("API Key not configured. Please set GEMINI_API_KEY in your environment.");
+        return; 
+    }
+
+    handleUpdateScene(id, { status: 'generating-video', error: undefined });
+    try {
+      // Use the ratio stored on the scene if available to match the image, otherwise current selection
+      const ratioToUse = scene.aspectRatio || selectedAspectRatio;
+      const videoUrl = await generateSceneVideo(scene.imageUrl, scene.visualPrompt, ratioToUse);
+      handleUpdateScene(id, { status: 'video-ready', videoUrl: videoUrl });
+    } catch (e: any) {
+       if (e.message && e.message.includes("Requested entity was not found")) {
+         setHasApiKey(false);
+         setGlobalError("API Key invalid or expired. Please check your GEMINI_API_KEY environment variable.");
+         handleUpdateScene(id, { status: 'image-ready' }); // Revert
+       } else {
+         handleUpdateScene(id, { status: 'error', error: "Video failed: " + e.message });
+       }
+    }
+  };
+
+  // Generate all images at once helper
+  const handleGenerateAllImages = async () => {
+    setStep(2); // Move to production view
+    // Trigger images sequentially to avoid rate limits if any, or parallel if robust
+    scenes.forEach(scene => {
+        if (!scene.imageUrl) handleGenerateImage(scene.id);
+    });
+  };
+
+  if (!hasApiKey) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-indigo-50 p-4">
+        <div className="max-w-md w-full bg-white p-8 rounded-3xl shadow-xl text-center">
+            <div className="w-16 h-16 bg-indigo-100 rounded-full flex items-center justify-center mx-auto mb-6 text-2xl">
+                🔐
+            </div>
+            <h1 className="text-2xl font-bold text-indigo-900 mb-2">API Key Required</h1>
+            <p className="text-slate-600 mb-4">
+                DreamTales AI requires a Gemini API key to generate stories and videos.
+            </p>
+            <div className="bg-slate-50 p-4 rounded-lg text-left text-sm mb-4">
+                <p className="font-semibold text-slate-700 mb-2">Setup Instructions:</p>
+                <ol className="list-decimal list-inside space-y-1 text-slate-600">
+                    <li>Get your API key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-indigo-600 underline">Google AI Studio</a></li>
+                    <li>Add it to your environment:<br/><code className="bg-white px-2 py-1 rounded text-xs mt-1 inline-block">GEMINI_API_KEY=your_key_here</code></li>
+                    <li>Restart the application</li>
+                </ol>
+            </div>
+            <p className="text-xs text-slate-400">
+                Uses Gemini & Veo. <a href="https://ai.google.dev/gemini-api/docs/billing" target="_blank" rel="noreferrer" className="underline hover:text-indigo-600">Billing info</a>
+            </p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-20">
+      {/* Header */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span className="text-2xl">✨</span>
+            <h1 className="font-bold text-xl tracking-tight text-indigo-900">DreamTales AI</h1>
+          </div>
+          {step > 0 && (
+            <button onClick={() => setStep(0)} className="text-sm font-medium text-slate-500 hover:text-indigo-600">
+              New Story
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 py-8">
+        
+        {globalError && (
+          <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 flex items-center gap-3">
+             <span>⚠️</span>
+             {globalError}
+          </div>
+        )}
+
+        {/* Step 0: Input */}
+        {step === 0 && (
+          <div className="max-w-2xl mx-auto mt-12 text-center space-y-8">
+            <div className="space-y-4">
+              <h2 className="text-4xl font-extrabold text-slate-900 leading-tight">
+                Create a magical <br/> <span className="text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-purple-600">Children's Book</span> in seconds.
+              </h2>
+              <p className="text-lg text-slate-600">
+                Enter a topic, and we'll write the story, draw the pictures, and animate them!
+              </p>
+            </div>
+
+            <div className="bg-white p-2 rounded-2xl shadow-lg border border-slate-200 flex flex-col md:flex-row gap-2">
+              <input 
+                type="text" 
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+                placeholder="e.g., A brave bunny who wants to fly to the moon..."
+                className="flex-1 p-4 bg-transparent outline-none text-slate-800 placeholder:text-slate-400"
+                onKeyDown={(e) => e.key === 'Enter' && handleGenerateStory()}
+              />
+              <Button 
+                onClick={handleGenerateStory} 
+                disabled={!topic.trim()} 
+                isLoading={isLoading}
+                className="md:w-auto w-full"
+              >
+                Generate Story
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap justify-center gap-2 text-sm text-slate-500">
+               <span>Ideas:</span>
+               <button onClick={() => setTopic("A robot who loves gardening")} className="px-3 py-1 bg-white border rounded-full hover:border-indigo-400 transition-colors">🤖 Gardening Robot</button>
+               <button onClick={() => setTopic("A kitten lost in a candy kingdom")} className="px-3 py-1 bg-white border rounded-full hover:border-indigo-400 transition-colors">🐱 Candy Kitten</button>
+               <button onClick={() => setTopic("A dragon who breathes bubbles")} className="px-3 py-1 bg-white border rounded-full hover:border-indigo-400 transition-colors">🐉 Bubble Dragon</button>
+            </div>
+          </div>
+        )}
+
+        {/* Step 1 & 2: Editor & Production */}
+        {step >= 1 && (
+          <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
+            
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+               <div>
+                  <h2 className="text-3xl font-bold text-slate-900">{title || "Untitled Story"}</h2>
+                  <p className="text-slate-500">Review your story and generate the magic.</p>
+               </div>
+               
+               {step === 1 && (
+                 <div className="flex flex-col items-end gap-2">
+                     <div className="flex gap-2">
+                        {/* Aspect Ratio Selector */}
+                        <div className="flex items-center gap-2 bg-white p-1 rounded-lg border border-slate-200">
+                            <span className="text-xs font-bold text-slate-400 px-2 uppercase">Size</span>
+                            <select 
+                                value={selectedAspectRatio} 
+                                onChange={(e) => setSelectedAspectRatio(e.target.value as AspectRatio)}
+                                className="text-sm font-semibold text-indigo-700 bg-transparent outline-none cursor-pointer pr-2"
+                            >
+                                {ASPECT_RATIOS.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
+                            </select>
+                        </div>
+
+                        {/* Style Selector */}
+                        <div className="flex items-center gap-2 bg-white p-1 rounded-lg border border-slate-200">
+                            <span className="text-xs font-bold text-slate-400 px-2 uppercase">Style</span>
+                            <select 
+                                value={selectedStyle} 
+                                onChange={(e) => setSelectedStyle(e.target.value as ArtStyle)}
+                                className="text-sm font-semibold text-indigo-700 bg-transparent outline-none cursor-pointer pr-2"
+                            >
+                                {STYLES.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+                            </select>
+                        </div>
+                     </div>
+                     <Button onClick={handleGenerateAllImages}>
+                        Create Illustrations &rarr;
+                     </Button>
+                 </div>
+               )}
+            </div>
+
+            {/* Scene Grid */}
+            <div className="grid grid-cols-1 gap-8">
+              {scenes.map((scene, index) => (
+                <SceneCard
+                  key={scene.id}
+                  index={index}
+                  scene={scene}
+                  onUpdate={handleUpdateScene}
+                  onGenerateImage={handleGenerateImage}
+                  onGenerateVideo={handleGenerateVideo}
+                  isGeneratingAny={isLoading} // Just passed down, though local loading handled by status
+                />
+              ))}
+            </div>
+
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default App;
